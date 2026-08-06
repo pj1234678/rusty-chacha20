@@ -1,26 +1,42 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write, Error, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::env;
 
 use argon2::{Argon2, Algorithm, Version, Params};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const KWK_SALT_SIZE:     usize    = 32; // The dynamic salt for the Key-Wrapping Key
-const SALT_SIZE:         usize    = 32; // The salt for the main encryption key
+const KWK_SALT_SIZE:     usize    = 32;
+const SALT_SIZE:         usize    = 32;
 const NONCE_SIZE:        usize    = 12;
-const NUM_CHUNKS_FIELD:  usize    = 8;
+const ARCHIVE_SIZE_FIELD: usize   = 8;
+const VIRTUAL_SIZE_FIELD: usize   = 8;
+const PARAMS_FIELD:      usize    = 12; // enc_key m_cost, t_cost, p_cost as u32 LE (inside encrypted payload)
+const NAME_SIZE:         usize    = 256; // Original source name, stored padded so the folder name survives decrypt
 
 const HEADER_NONCE_SIZE: usize    = 12;
-const HEADER_PAYLOAD_SIZE: usize  = SALT_SIZE + NONCE_SIZE + NUM_CHUNKS_FIELD;
+const HEADER_CLEAR_SIZE: usize    = KWK_SALT_SIZE + HEADER_NONCE_SIZE;
+const HEADER_PAYLOAD_SIZE: usize  = SALT_SIZE + NONCE_SIZE + ARCHIVE_SIZE_FIELD + VIRTUAL_SIZE_FIELD + PARAMS_FIELD + NAME_SIZE;
 const TAG_SIZE:          usize    = 16;
 
-// Total size: 32 + 12 + 52 + 16 = 112 bytes
-const HEADER_SIZE:       usize    = KWK_SALT_SIZE + HEADER_NONCE_SIZE + HEADER_PAYLOAD_SIZE + TAG_SIZE;
+// Total size: 44 clear + 328 payload + 16 tag = 388 bytes; every byte is uniform random
+const HEADER_SIZE:       usize    = HEADER_CLEAR_SIZE + HEADER_PAYLOAD_SIZE + TAG_SIZE;
 
-const CHUNK_SIZE:        usize    = 65_536;
-const MB_BOUNDARY:       u64      = 1_048_576; // 1 MB
+const CHUNK_MIN:         usize    = 32_768;
+const CHUNK_MAX:         usize    = 262_144;
+
+const ARGON2_M_COST:     u32      = 131_072; // KiB (128 MiB)
+const ARGON2_T_COST:     u32      = 3;
+const ARGON2_P_COST:     u32      = 4;
+
+const MAX_PADDING_BYTES: u64      = 67_108_864; // 64 MiB
+
+const NAME_ALPHABET:     &[u8]    = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const NAME_MIN_LEN:      usize    = 8;
+const NAME_MAX_LEN:      usize    = 32;
+const NAME_EXTENSIONS:   &[&str]  = &[".dat", ".bak", ".tmp", ".cache", ".blob", ".part"];
 
 // ── CSPRNG ────────────────────────────────────────────────────────────────────
 
@@ -48,6 +64,37 @@ fn fill_random(buf: &mut [u8]) {
 
 fn get_secure_salt()  -> [u8; 32] { let mut s = [0u8; 32]; fill_random(&mut s); s }
 fn get_secure_nonce() -> [u8; 12] { let mut n = [0u8; 12]; fill_random(&mut n); n }
+
+fn random_u64_in(max_inclusive: u64) -> u64 {
+    let mut b = [0u8; 8];
+    fill_random(&mut b);
+    u64::from_le_bytes(b) % (max_inclusive + 1)
+}
+
+fn random_alphanum_char() -> char {
+    loop {
+        let mut b = [0u8; 1];
+        fill_random(&mut b);
+        let v = b[0] as usize;
+        if v < 248 {
+            return NAME_ALPHABET[v % 62] as char;
+        }
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn chunk_size_at(seed: &[u8; 12], idx: u64) -> usize {
+    let base = u64::from_le_bytes(seed[0..8].try_into().unwrap());
+    let v = splitmix64(base.wrapping_add(idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    CHUNK_MIN + (v as usize % (CHUNK_MAX - CHUNK_MIN + 1))
+}
 
 // ── ChaCha20 & Poly1305 (RFC 8439) ────────────────────────────────────────────
 
@@ -313,8 +360,8 @@ fn decrypt_chunk(enc_key: &[u8; 32], base_nonce: &[u8; 12], chunk_idx: u64, ciph
     Ok(pt)
 }
 
-fn derive_key(password: &[u8], kdf_salt: &[u8; 32]) -> [u8; 32] {
-    let params = Params::new(1_048_576, 8, 8, Some(32)).expect("Argon2id: invalid parameters");
+fn derive_key(password: &[u8], kdf_salt: &[u8; 32], m_cost: u32, t_cost: u32, p_cost: u32) -> [u8; 32] {
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32)).expect("Argon2id: invalid parameters");
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut output_key = [0u8; 32];
     argon2.hash_password_into(password, kdf_salt, &mut output_key).expect("Argon2id hashing failed");
@@ -345,13 +392,11 @@ fn zero_sensitive_vec(v: &mut Vec<u8>) {
 
 // ── Containerization (Folder Packing) ─────────────────────────────────────────
 
-/// Recursively traverses all subfolders and folders down to an infinite depth level, mapping paths relative to `base`.
 fn collect_files(dir: &Path, base: &Path, files: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     if dir.is_dir() {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             if path.is_dir() {
-                // Infinitely descends to map the subfolder content
                 collect_files(&path, base, files)?;
             } else {
                 if let Ok(rel_path) = path.strip_prefix(base) {
@@ -436,47 +481,92 @@ impl Read for ArchiveReader {
 
 // ── Encryption Engine ─────────────────────────────────────────────────────────
 
+struct RandomFiller {
+    remaining: u64,
+}
+
+impl RandomFiller {
+    fn new(remaining: u64) -> Self {
+        Self { remaining }
+    }
+}
+
+impl Read for RandomFiller {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() { return Ok(0); }
+        let n = std::cmp::min(buf.len() as u64, self.remaining) as usize;
+        fill_random(&mut buf[..n]);
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn compute_archive_size(files: &[(String, PathBuf)]) -> io::Result<u64> {
+    let mut archive_size: u64 = 2; // EOA marker
+    for (rel_path, abs_path) in files {
+        let path_bytes = rel_path.as_bytes();
+        if path_bytes.len() > u16::MAX as usize {
+            return Err(Error::new(ErrorKind::InvalidData,
+                format!("Path too long for container (max 65535 bytes): {}", rel_path)));
+        }
+        let file_len = fs::metadata(abs_path)?.len();
+        archive_size = match archive_size
+            .checked_add(2)
+            .and_then(|s| s.checked_add(path_bytes.len() as u64))
+            .and_then(|s| s.checked_add(8))
+            .and_then(|s| s.checked_add(file_len))
+        {
+            Some(s) => s,
+            None => return Err(Error::new(ErrorKind::InvalidData, "Archive size overflow")),
+        };
+    }
+    Ok(archive_size)
+}
+
 fn process_encrypt(source_path: &Path, password: &[u8]) -> io::Result<()> {
     let mut files = Vec::new();
     let base_path = if source_path.is_dir() { source_path } else { source_path.parent().unwrap_or(Path::new(".")) };
     collect_files(source_path, base_path, &mut files)?;
 
-    let mut payload_size: u64 = 0;
-    for (rel_path, abs_path) in &files {
-        let path_len = rel_path.as_bytes().len() as u16;
-        let file_size = fs::metadata(abs_path)?.len();
-        payload_size += 2 + (path_len as u64) + 8 + file_size;
-    }
-    payload_size += 2; // EOA marker
-
-    let remainder = payload_size % MB_BOUNDARY;
-    let padding_len = if remainder == 0 { 0 } else { MB_BOUNDARY - remainder };
-    
-    let virtual_size = payload_size + padding_len;
-    let num_chunks: u64 = if virtual_size == 0 { 0 } else { (virtual_size + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64 };
+    let archive_size = compute_archive_size(&files)?;
 
     let parent_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut rand_name_bytes = [0u8; 16];
-    fill_random(&mut rand_name_bytes);
-    let rand_hex_name: String = rand_name_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    
-    let temp_path   = parent_dir.join(format!("tmp_{}.enc", rand_hex_name));
-    let output_path = parent_dir.join(format!("{}.chacha20", rand_hex_name));
+    let name_len = NAME_MIN_LEN + random_u64_in((NAME_MAX_LEN - NAME_MIN_LEN) as u64) as usize;
+    let mut rand_name: String = (0..name_len).map(|_| random_alphanum_char()).collect();
+    rand_name.push_str(NAME_EXTENSIONS[random_u64_in((NAME_EXTENSIONS.len() - 1) as u64) as usize]);
+    let output_path = parent_dir.join(&rand_name);
 
-	let kwk_salt   = get_secure_salt();
+    let padding_len = random_u64_in(MAX_PADDING_BYTES);
+    let virtual_size = archive_size + padding_len;
+
+    let kwk_salt   = get_secure_salt();
     let kdf_salt   = get_secure_salt();
     let base_nonce = get_secure_nonce();
 
-eprintln!("Deriving Key-Wrapping Key (KWK)...");
-let mut kwk = derive_key(password, &kwk_salt); // 2. Pass the dynamic salt here
-eprintln!("Deriving Main Encryption Key...");
-let mut enc_key = derive_key(password, &kdf_salt);
+    eprintln!("Deriving Key-Wrapping Key (KWK)...");
+    let mut kwk = derive_key(password, &kwk_salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
+    eprintln!("Deriving Main Encryption Key...");
+    let mut enc_key = derive_key(password, &kdf_salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
+
+    let source_name: &OsStr = if source_path.is_dir() {
+        source_path.file_name().unwrap_or_default()
+    } else {
+        source_path.file_stem().unwrap_or_default()
+    };
+    let mut name_bytes = source_name.as_encoded_bytes().to_vec();
+    if name_bytes.len() > NAME_SIZE { name_bytes.truncate(NAME_SIZE); }
 
     let header_nonce = get_secure_nonce();
     let mut header_payload = Vec::with_capacity(HEADER_PAYLOAD_SIZE);
     header_payload.extend_from_slice(&kdf_salt);
     header_payload.extend_from_slice(&base_nonce);
-    header_payload.extend_from_slice(&num_chunks.to_le_bytes());
+    header_payload.extend_from_slice(&archive_size.to_le_bytes());
+    header_payload.extend_from_slice(&virtual_size.to_le_bytes());
+    header_payload.extend_from_slice(&ARGON2_M_COST.to_le_bytes());
+    header_payload.extend_from_slice(&ARGON2_T_COST.to_le_bytes());
+    header_payload.extend_from_slice(&ARGON2_P_COST.to_le_bytes());
+    header_payload.extend_from_slice(&name_bytes);
+    header_payload.resize(HEADER_PAYLOAD_SIZE, 0);
 
     let poly_block = ChaCha20::new(&kwk, &header_nonce, 0).poly_key_block();
     let mut poly_key = [0u8; 32];
@@ -487,35 +577,36 @@ let mut enc_key = derive_key(password, &kdf_salt);
     zero_sensitive(&mut poly_key);
     zero_sensitive(&mut kwk);
 
-let mut output_file = File::create(&temp_path)?;
-output_file.write_all(&kwk_salt)?;     // 3. Write the plaintext KWK salt FIRST
-output_file.write_all(&header_nonce)?;
-output_file.write_all(&header_payload)?;
-output_file.write_all(&tag)?;
+    let mut output_file = File::create(&output_path)?;
+    output_file.write_all(&kwk_salt)?;
+    output_file.write_all(&header_nonce)?;
+    output_file.write_all(&header_payload)?;
+    output_file.write_all(&tag)?;
 
     let archive_reader = ArchiveReader::new(files)?;
-    let mut full_reader = archive_reader.chain(io::repeat(0).take(padding_len));
+    let mut full_reader = archive_reader.chain(RandomFiller::new(padding_len));
 
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    for chunk_idx in 0..num_chunks {
-        let to_read = if chunk_idx == num_chunks - 1 {
-            (virtual_size - chunk_idx * CHUNK_SIZE as u64) as usize
-        } else {
-            CHUNK_SIZE
-        };
+    let mut buf = vec![0u8; CHUNK_MAX];
+    let mut written: u64 = 0;
+    let mut chunk_idx: u64 = 0;
+    while written < virtual_size {
+        let size = chunk_size_at(&base_nonce, chunk_idx);
+        let to_read = std::cmp::min(size as u64, virtual_size - written) as usize;
 
         full_reader.read_exact(&mut buf[..to_read])?;
         let (ct, tag) = encrypt_chunk(&enc_key, &base_nonce, chunk_idx, &buf[..to_read]);
         output_file.write_all(&ct)?;
         output_file.write_all(&tag)?;
+        written += to_read as u64;
+        chunk_idx += 1;
     }
 
     output_file.sync_all()?;
-    fs::rename(&temp_path, &output_path)?;
+
     zero_sensitive(&mut enc_key);
     zero_sensitive(&mut buf);
 
-    println!("Encrypted: {} → {} (Container Padded to {} bytes)", source_path.display(), output_path.display(), virtual_size);
+    println!("Encrypted: {} → {} (Archive {} bytes, Container Padded to {} bytes)", source_path.display(), output_path.display(), archive_size, virtual_size);
     Ok(())
 }
 
@@ -525,10 +616,10 @@ struct DecryptReader<'a> {
     input_file: File,
     enc_key: &'a [u8; 32],
     base_nonce: &'a [u8; 12],
-    num_chunks: u64,
-    current_chunk: u64,
+    virtual_size: u64,
+    written: u64,
+    chunk_idx: u64,
     buffer: std::io::Cursor<Vec<u8>>,
-    last_chunk_ct_len: usize,
 }
 
 impl<'a> Read for DecryptReader<'a> {
@@ -536,19 +627,21 @@ impl<'a> Read for DecryptReader<'a> {
         loop {
             let n = self.buffer.read(buf)?;
             if n > 0 { return Ok(n); }
-            if self.current_chunk >= self.num_chunks { return Ok(0); }
+            if self.written >= self.virtual_size { return Ok(0); }
 
-            let ct_len = if self.current_chunk < self.num_chunks - 1 { CHUNK_SIZE } else { self.last_chunk_ct_len };
+            let size = chunk_size_at(self.base_nonce, self.chunk_idx);
+            let ct_len = std::cmp::min(size as u64, self.virtual_size - self.written) as usize;
             let mut chunk_buf = vec![0u8; ct_len + TAG_SIZE];
             self.input_file.read_exact(&mut chunk_buf)?;
             
             let (ct_slice, tag_slice) = chunk_buf.split_at(ct_len);
             let expected_tag: [u8; 16] = tag_slice.try_into().unwrap();
 
-            match decrypt_chunk(self.enc_key, self.base_nonce, self.current_chunk, ct_slice, &expected_tag) {
+            match decrypt_chunk(self.enc_key, self.base_nonce, self.chunk_idx, ct_slice, &expected_tag) {
                 Ok(pt) => {
                     self.buffer = std::io::Cursor::new(pt);
-                    self.current_chunk += 1;
+                    self.written += ct_len as u64;
+                    self.chunk_idx += 1;
                 }
                 Err(()) => {
                     return Err(Error::new(ErrorKind::InvalidData, "Authentication FAILED on chunk. Corrupted file."));
@@ -558,10 +651,24 @@ impl<'a> Read for DecryptReader<'a> {
     }
 }
 
+fn sanitize_component(name: &OsStr) -> String {
+    let mut s: String = name.to_string_lossy().into_owned();
+    s = s.chars().map(|ch| {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            '_'
+        } else {
+            ch
+        }
+    }).collect();
+    while s.ends_with('.') || s.ends_with(' ') { s.pop(); }
+    if s.is_empty() { s.push('_'); }
+    s
+}
+
 fn sanitize_path(path: &str) -> PathBuf {
     let mut clean = PathBuf::new();
     for component in Path::new(path).components() {
-        if let std::path::Component::Normal(c) = component { clean.push(c); }
+        if let std::path::Component::Normal(c) = component { clean.push(sanitize_component(c)); }
     }
     clean
 }
@@ -576,14 +683,13 @@ fn process_decrypt(filepath: &Path, password: &[u8]) -> io::Result<()> {
     let mut header_buf = [0u8; HEADER_SIZE];
     input_file.read_exact(&mut header_buf)?;
 
-// 1. Shift the slice windows to extract the salt and data correctly
-let kwk_salt: [u8; 32]     = header_buf[0..32].try_into().unwrap();
-let header_nonce: [u8; 12] = header_buf[32..44].try_into().unwrap();
-let mut header_payload: Vec<u8> = header_buf[44..96].to_vec();
-let expected_tag: [u8; 16] = header_buf[96..112].try_into().unwrap();
+    let kwk_salt: [u8; 32]     = header_buf[0..32].try_into().unwrap();
+    let header_nonce: [u8; 12] = header_buf[32..44].try_into().unwrap();
+    let mut header_payload: Vec<u8> = header_buf[HEADER_CLEAR_SIZE..HEADER_CLEAR_SIZE + HEADER_PAYLOAD_SIZE].to_vec();
+    let expected_tag: [u8; 16] = header_buf[HEADER_CLEAR_SIZE + HEADER_PAYLOAD_SIZE..HEADER_SIZE].try_into().unwrap();
 
     eprintln!("Attempting to decrypt header with KWK...");
-let mut kwk = derive_key(password, &kwk_salt); // 2. Use the extracted dynamic salt
+    let mut kwk = derive_key(password, &kwk_salt, ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST);
 
     let poly_block = ChaCha20::new(&kwk, &header_nonce, 0).poly_key_block();
     let mut poly_key = [0u8; 32];
@@ -602,55 +708,64 @@ let mut kwk = derive_key(password, &kwk_salt); // 2. Use the extracted dynamic s
 
     let kdf_salt: [u8; 32] = header_payload[0..32].try_into().unwrap();
     let base_nonce: [u8; 12] = header_payload[32..44].try_into().unwrap();
-    let num_chunks = u64::from_le_bytes(header_payload[44..52].try_into().unwrap());
+    let archive_size = u64::from_le_bytes(header_payload[44..52].try_into().unwrap());
+    let virtual_size = u64::from_le_bytes(header_payload[52..60].try_into().unwrap());
+    let m_cost = u32::from_le_bytes(header_payload[60..64].try_into().unwrap());
+    let t_cost = u32::from_le_bytes(header_payload[64..68].try_into().unwrap());
+    let p_cost = u32::from_le_bytes(header_payload[68..72].try_into().unwrap());
+    let name_bytes = &header_payload[72..72 + NAME_SIZE];
+    let name_end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+    let orig_name = unsafe { OsString::from_encoded_bytes_unchecked(name_bytes[..name_end].to_vec()) };
 
     eprintln!("Header unlocked. Deriving main Encryption Key...");
-    let mut enc_key = derive_key(password, &kdf_salt);
-
-    let body_size         = file_size - HEADER_SIZE as u64;
-    let full_chunks       = if num_chunks == 0 { 0 } else { num_chunks - 1 };
-    let full_chunk_ct     = (CHUNK_SIZE + TAG_SIZE) as u64;
-    let last_chunk_ct_len = (body_size - full_chunks * full_chunk_ct - TAG_SIZE as u64) as usize;
+    let mut enc_key = derive_key(password, &kdf_salt, m_cost, t_cost, p_cost);
 
     let parent_dir = filepath.parent().unwrap_or_else(|| Path::new("."));
-    let out_folder_name = filepath.file_stem().unwrap_or_default().to_string_lossy().into_owned() + "_decrypted";
+    let base_name = if orig_name.is_empty() {
+        filepath.file_stem().unwrap_or_default()
+    } else {
+        &orig_name
+    };
+    let out_folder_name = format!("{}_decrypted", sanitize_component(base_name));
     let target_dir = parent_dir.join(out_folder_name);
     fs::create_dir_all(&target_dir)?;
 
-    let mut decrypt_stream = DecryptReader {
+    let decrypt_stream = DecryptReader {
         input_file,
         enc_key: &enc_key,
         base_nonce: &base_nonce,
-        num_chunks,
-        current_chunk: 0,
+        virtual_size,
+        written: 0,
+        chunk_idx: 0,
         buffer: std::io::Cursor::new(Vec::new()),
-        last_chunk_ct_len,
     };
+
+    let mut reader = decrypt_stream.take(archive_size);
 
     loop {
         let mut len_buf = [0u8; 2];
-        if decrypt_stream.read_exact(&mut len_buf).is_err() { break; }
+        if reader.read_exact(&mut len_buf).is_err() { break; }
         let path_len = u16::from_le_bytes(len_buf);
-        
+
         if path_len == 0 { break; } // EOA Marker hit.
 
         let mut path_bytes = vec![0u8; path_len as usize];
-        decrypt_stream.read_exact(&mut path_bytes)?;
+        reader.read_exact(&mut path_bytes)?;
         let rel_path_str = String::from_utf8_lossy(&path_bytes);
-        
+
         let safe_path = sanitize_path(rel_path_str.as_ref());
         let out_path = target_dir.join(safe_path);
-        
+
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
         let mut size_buf = [0u8; 8];
-        decrypt_stream.read_exact(&mut size_buf)?;
+        reader.read_exact(&mut size_buf)?;
         let file_size = u64::from_le_bytes(size_buf);
 
         let mut out_file = File::create(&out_path)?;
-        let mut file_reader = decrypt_stream.by_ref().take(file_size);
+        let mut file_reader = reader.by_ref().take(file_size);
         io::copy(&mut file_reader, &mut out_file)?;
     }
 
@@ -661,16 +776,28 @@ let mut kwk = derive_key(password, &kwk_salt); // 2. Use the extracted dynamic s
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+fn read_password() -> io::Result<Vec<u8>> {
+    if let Ok(p) = env::var("CHACHA20_PASSWORD") {
+        return Ok(p.into_bytes());
+    }
+    eprintln!("Enter password: ");
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    if line.ends_with('\n') { line.pop(); }
+    if line.ends_with('\r') { line.pop(); }
+    Ok(line.into_bytes())
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 {
-        eprintln!("Usage: chacha20 [encrypt|decrypt] [path_or_folder] [password]");
+    if args.len() != 3 {
+        eprintln!("Usage: chacha20 [encrypt|decrypt] [path_or_folder]");
         std::process::exit(1);
     }
 
     let operation = &args[1];
     let path      = PathBuf::from(&args[2]);
-    let mut password_bytes = args[3].clone().into_bytes();
+    let mut password_bytes = read_password()?;
 
     let result = match operation.as_str() {
         "encrypt" => process_encrypt(&path, &password_bytes),
